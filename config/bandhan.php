@@ -3,8 +3,8 @@
 return [
     'TriggeredByUserId' => env('BANDHAN_TRIGGERED_BY_USER_ID', '256136'),
     'ApplicationId'     => env('BANDHAN_APPLICATION_ID', '101'),
-    'EncryptionKey'     => env('BANDHAN_ENCRYPTION_KEY', 'b8832e5779ba07289d9e384ea82f774d'),
-    'IvData'            => env('BANDHAN_IV_DATA', 'LBNIC@Bandhan826'),
+    'EncryptionKey'     => env('BANDHAN_ENCRYPTION_KEY', '5a2152a13ad577a707a5533fb30f4bca'),
+    'IvData'            => env('BANDHAN_IV_DATA', 'Bandhan@NIC12345'),
     'ApiEndpoint'       => env('BANDHAN_API_ENDPOINT', null),
 
     // ─────────────────────────────────────────────────────────────────

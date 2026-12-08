@@ -1548,6 +1548,15 @@ class BandhanTransactionService
                     $plainText = @gzinflate($decryptedBinary);
                 }
                 if ($plainText === false) {
+                    $base64Decoded = base64_decode(trim($decryptedBinary), true);
+                    if ($base64Decoded !== false) {
+                        $plainText = @gzuncompress($base64Decoded);
+                        if ($plainText === false) {
+                            $plainText = @gzinflate($base64Decoded);
+                        }
+                    }
+                }
+                if ($plainText === false) {
                     $plainText = $decryptedBinary;
                 }
 
