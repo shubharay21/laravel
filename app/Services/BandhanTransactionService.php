@@ -1164,31 +1164,61 @@ class BandhanTransactionService
 
         if ($actionId === '1072') {
             $responseData = $this->buildStandardSuccessResponse($parsed, 'This lot number is already exists');
-            $response = response()->json(json_encode($responseData), 200);
+            $response = response()->json($responseData, 200);
             $this->logActionResponse($actionId, $response, $lotNumber);
             return $response;
         }
 
-        $response = response()->json([
-            'status'  => 'success',
-            'message' => "Action {$actionId} lot transaction upload processed and saved into {$folder}/.",
-            'data'    => [
-                'transaction_id'          => $transactionRecord ? $transactionRecord->id : null,
-                'action_id'               => $actionId,
-                'lot_number'              => $lotNumber,
-                'folder'                  => $folder,
-                'encrypted_file'          => $encryptedFileName,
-                'decrypted_file'          => $decryptedFileName,
-                'decrypted_records_count' => $totalBeneficiariesCount,
-            ]
-        ], 200);
+        // Dynamic response matching FLDC_Payment PaymentLotService::pushPaymentLotToBandhan (Action 3717)
+        $responseStatusOverride = $this->getDynamicParam($parsed, $rawData, ['ResponseStatus', 'responseStatus']);
+        $errorCodeOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorCode', 'errorCode', 'responseCode']);
+        $errorMessageOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorMessage', 'errorMessage']);
+        $errorDetailOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorDetail', 'errorDetail']);
+        $isBlockedOverride = $this->getDynamicParam($parsed, $rawData, ['IsActionBlocked', 'isActionBlocked']);
+        $simulateDuplicate = filter_var($this->getDynamicParam($parsed, $rawData, ['simulateDuplicate', 'duplicate'], false), FILTER_VALIDATE_BOOLEAN);
+
+        if ($simulateDuplicate) {
+            $responseData = $this->buildStandardSuccessResponse($parsed, (string)($errorMessageOverride ?? 'This lot number is already exists'));
+            $responseData['ResponseStatus'] = 'FAILURE';
+            $responseData['ErrorCode'] = (string)($errorCodeOverride ?? 'DUP01');
+            $responseData['ErrorDetail'] = (string)($errorDetailOverride ?? 'Duplicate lot upload');
+        } elseif (empty($decryptedPlainText) && empty($responseStatusOverride)) {
+            $responseData = $this->buildStandardSuccessResponse($parsed, 'Encrypted payload (@data) could not be decrypted or is empty.');
+            $responseData['ResponseStatus'] = 'FAILURE';
+            $responseData['ErrorCode'] = 'ERR01';
+        } else {
+            $responseData = $this->buildStandardSuccessResponse($parsed, (string)($errorMessageOverride ?? ''));
+            if ($responseStatusOverride !== null) {
+                $responseData['ResponseStatus'] = strtoupper(trim((string)$responseStatusOverride));
+            }
+            $responseData['ErrorCode'] = (string)($errorCodeOverride ?? '00');
+            if ($errorDetailOverride !== null) {
+                $responseData['ErrorDetail'] = (string)$errorDetailOverride;
+            }
+            if ($isBlockedOverride !== null) {
+                $responseData['IsActionBlocked'] = filter_var($isBlockedOverride, FILTER_VALIDATE_BOOLEAN);
+            }
+        }
+
+        $responseData['data'] = [
+            'transaction_id'          => $transactionRecord ? $transactionRecord->id : null,
+            'action_id'               => $actionId,
+            'lot_number'              => $lotNumber,
+            'folder'                  => $folder,
+            'encrypted_file'          => $encryptedFileName,
+            'decrypted_file'          => $decryptedFileName,
+            'decrypted_records_count' => $totalBeneficiariesCount,
+        ];
+
+        $response = response()->json($responseData, 200);
         $this->logActionResponse($actionId, $response, $lotNumber, ['transaction_id' => $transactionRecord?->id]);
         return $response;
     }
 
     /**
      * ACTION 3718 (Right column) / 1073: Lot Transaction Info
-     * Queries database/storage for lot transaction status and counts, returning formatted response.
+     * Queries database/storage for lot transaction status and counts, returning dynamic formatted response
+     * matching FLDC_Payment PaymentLotService::checkPaymentLotStatus.
      */
     public function handleLotTransactionInfo(array $parsed, array $rawData, ?string $rawContent = null)
     {
@@ -1196,24 +1226,44 @@ class BandhanTransactionService
         $lotNumber = $parsed['lotNumber'];
         $recordCount = $parsed['recordCount'];
 
-        $totalRecord = 0;
-        $successCount = 0;
-        $rejectedCount = 0;
+        // Check for gateway error / blocked simulation overrides
+        $responseStatusOverride = $this->getDynamicParam($parsed, $rawData, ['ResponseStatus', 'responseStatus']);
+        $errorMessageOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorMessage', 'errorMessage']);
+        $isBlockedOverride = $this->getDynamicParam($parsed, $rawData, ['IsActionBlocked', 'isActionBlocked']);
 
+        if (
+            ($responseStatusOverride !== null && strtoupper(trim((string)$responseStatusOverride)) === 'FAILURE')
+            || filter_var($isBlockedOverride, FILTER_VALIDATE_BOOLEAN)
+        ) {
+            $errResp = $this->buildStandardSuccessResponse($parsed, (string)($errorMessageOverride ?? 'Request blocked or failed by gateway.'));
+            $errResp['ResponseStatus'] = 'FAILURE';
+            $errResp['IsActionBlocked'] = filter_var($isBlockedOverride, FILTER_VALIDATE_BOOLEAN);
+            $response = response()->json($errResp, 200);
+            $this->logActionResponse($actionId, $response, $lotNumber);
+            return $response;
+        }
+
+        $totalRecord = 0;
+
+        // 1. Check pgsql_payment bandhan.lot_master / bandhan.lot_details
         if (!empty($lotNumber)) {
-            // 1. Check local BandhanTransactionDetail
+            $pgLot = $this->resolvePaymentLotFromPgsql($lotNumber);
+            if ($pgLot['master'] && !empty($pgLot['master']->ben_count)) {
+                $totalRecord = (int)$pgLot['master']->ben_count;
+            } elseif ($pgLot['details']->isNotEmpty()) {
+                $totalRecord = $pgLot['details']->count();
+            }
+        }
+
+        // 2. Check local BandhanTransactionDetail / BandhanTransaction
+        if ($totalRecord === 0 && !empty($lotNumber)) {
             $detailsCount = BandhanTransactionDetail::where('lot_number', $lotNumber)->count();
             if ($detailsCount > 0) {
                 $totalRecord = $detailsCount;
-                $rejectedCount = (int)ceil($totalRecord * 0.03); // ~3% simulated rejection rate matching 3719
-                $successCount = max(0, $totalRecord - $rejectedCount);
             } else {
-                // 2. Check BandhanTransaction header
                 $tx = BandhanTransaction::where('lot_number', $lotNumber)->latest()->first();
                 if ($tx && $tx->record_count) {
                     $totalRecord = (int)$tx->record_count;
-                    $rejectedCount = (int)ceil($totalRecord * 0.03);
-                    $successCount = max(0, $totalRecord - $rejectedCount);
                 }
             }
         }
@@ -1232,8 +1282,6 @@ class BandhanTransactionService
                         $fileData = Storage::disk('local')->get($latestFile);
                         $lines = array_filter(preg_split('/\r\n|\r|\n/', trim($fileData)), fn($l) => trim($l) !== '');
                         $totalRecord = count($lines);
-                        $rejectedCount = (int)ceil($totalRecord * 0.03);
-                        $successCount = max(0, $totalRecord - $rejectedCount);
                         break;
                     }
                 }
@@ -1242,22 +1290,77 @@ class BandhanTransactionService
 
         if ($totalRecord === 0 && !empty($recordCount)) {
             $totalRecord = (int)$recordCount;
-            $rejectedCount = (int)ceil($totalRecord * 0.03);
+        }
+
+        // Track 1st hit (Processing) vs 2nd+ hit (Completed) state per lot number
+        $cleanLot = !empty($lotNumber) ? preg_replace('/[^A-Za-z0-9_-]/', '', (string)$lotNumber) : 'default_lot';
+        $stateFolder = $this->getActionFolder($actionId);
+        $statePath = "{$stateFolder}/lot_state_{$cleanLot}.json";
+
+        $isReset = !empty($rawData['reset']) || request()->boolean('reset');
+        $forcedHit = $this->getDynamicParam($parsed, $rawData, ['hit']);
+
+        $state = [];
+        if (!$isReset && Storage::disk('local')->exists($statePath)) {
+            try {
+                $state = json_decode(Storage::disk('local')->get($statePath), true) ?: [];
+            } catch (\Exception $e) {
+                $state = [];
+            }
+        }
+
+        $previousHits = (int)($state['hits'] ?? 0);
+        $hitNumber = $forcedHit !== null ? (int)$forcedHit : ($previousHits + 1);
+
+        $reqSuccess = $this->getDynamicParam($parsed, $rawData, ['responseSuccess', 'successCount', 'success_count']);
+        $reqFailed = $this->getDynamicParam($parsed, $rawData, ['responseFailed', 'rejectedCount', 'failed_count']);
+        $reqStatus = $this->getDynamicParam($parsed, $rawData, ['status']);
+
+        $hasManualOverrides = ($reqSuccess !== null || $reqFailed !== null || $reqStatus !== null);
+
+        if ($hasManualOverrides) {
+            $status = $reqStatus !== null ? (string)$reqStatus : ($hitNumber >= 2 ? 'Completed' : 'Processing');
+            $rejectedCount = $reqFailed !== null
+                ? (int)$reqFailed
+                : ($totalRecord > 0 ? (int)floor(($totalRecord - 1) / 30) : 0);
+            $successCount = $reqSuccess !== null
+                ? (int)$reqSuccess
+                : (strcasecmp($status, 'Completed') === 0 || strcasecmp($status, 'Success') === 0 ? max(0, $totalRecord - $rejectedCount) : 0);
+        } elseif ($hitNumber === 1) {
+            $status = 'Processing';
+            $successCount = 0;
+            $rejectedCount = 0;
+        } else {
+            $status = 'Completed';
+            $rejectedCount = $totalRecord > 0 ? (int)floor(($totalRecord - 1) / 30) : 0;
             $successCount = max(0, $totalRecord - $rejectedCount);
         }
+
+        $stateData = [
+            'lot_number'    => $lotNumber,
+            'hits'          => $hitNumber,
+            'status'        => $status,
+            'total_record'  => $totalRecord,
+            'success_count' => $successCount,
+            'failed_count'  => $rejectedCount,
+            'updated_at'    => date('Y-m-d H:i:s'),
+        ];
+        Storage::disk('local')->put($statePath, json_encode($stateData, JSON_PRETTY_PRINT));
 
         $recordsList = [
             ["Fn" => "lotNumber", "Fv" => (string)($lotNumber ?? "T303202604132443"), "Dt" => ""],
             ["Fn" => "totalRecord", "Fv" => (string)$totalRecord, "Dt" => ""],
             ["Fn" => "date", "Fv" => date('d-m-Y H:i:s'), "Dt" => ""],
-            ["Fn" => "status", "Fv" => "Completed", "Dt" => ""],
+            ["Fn" => "status", "Fv" => $status, "Dt" => ""],
             ["Fn" => "successCount", "Fv" => (string)$successCount, "Dt" => ""],
             ["Fn" => "rejectedCount", "Fv" => (string)$rejectedCount, "Dt" => ""]
         ];
 
         $responseData = $this->buildTupleResponse($parsed, $recordsList);
-        $response = response()->json(json_encode($responseData), 200);
+        $response = response()->json($responseData, 200);
         $this->logActionResponse($actionId, $response, $lotNumber, [
+            'hit_number'    => $hitNumber,
+            'status'        => $status,
             'totalRecord'   => $totalRecord,
             'successCount'  => $successCount,
             'rejectedCount' => $rejectedCount,
@@ -1279,12 +1382,32 @@ class BandhanTransactionService
 
         // CASE 1: Outbound Pull Request (Generate and return encrypted transaction response)
         if (empty($encryptedData)) {
+            $responseStatusOverride = $this->getDynamicParam($parsed, $rawData, ['ResponseStatus', 'responseStatus']);
+            $errorCodeOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorCode', 'errorCode']);
+            $errorMessageOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorMessage', 'errorMessage']);
+            $errorDetailOverride = $this->getDynamicParam($parsed, $rawData, ['ErrorDetail', 'errorDetail']);
+            $isBlockedOverride = $this->getDynamicParam($parsed, $rawData, ['IsActionBlocked', 'isActionBlocked']);
+
+            if (
+                ($responseStatusOverride !== null && in_array(strtoupper(trim((string)$responseStatusOverride)), ['FAILURE', 'FAILED'], true))
+                || filter_var($isBlockedOverride, FILTER_VALIDATE_BOOLEAN)
+            ) {
+                $errResp = $this->buildStandardSuccessResponse($parsed, (string)($errorMessageOverride ?? 'Failed to download payment response from bank gateway.'));
+                $errResp['ResponseStatus'] = 'FAILURE';
+                $errResp['ErrorCode'] = (string)($errorCodeOverride ?? 'ERR01');
+                $errResp['ErrorDetail'] = (string)($errorDetailOverride ?? '');
+                $errResp['IsActionBlocked'] = filter_var($isBlockedOverride, FILTER_VALIDATE_BOOLEAN);
+                $response = response()->json($errResp, 200);
+                $this->logActionResponse($actionId, $response, $lotNumber);
+                return $response;
+            }
+
             $lotNo = $lotNumber;
-            if ($lotNo === null) {
-                $errResponse = response()->json([
-                    'status' => 'error',
-                    'message' => 'Lot number not found in request data'
-                ], 400);
+            if ($lotNo === null || trim((string)$lotNo) === '') {
+                $errResp = $this->buildStandardSuccessResponse($parsed, 'Lot number not found in request data');
+                $errResp['ResponseStatus'] = 'FAILURE';
+                $errResp['ErrorCode'] = '400';
+                $errResponse = response()->json($errResp, 400);
                 $this->logActionResponse($actionId, $errResponse, $lotNo);
                 return $errResponse;
             }
@@ -1292,14 +1415,14 @@ class BandhanTransactionService
             $timestamp = date('Ymd_His');
             $filename = "enc_ben_transaction_response_{$lotNo}_{$timestamp}.txt";
 
-            try {
-                $lotBeneficiaryDetails = DB::connection('pgsql_payment')->table('bandhan.lot_details')
-                    ->where('lot_no', $lotNo)
-                    ->get();
-            } catch (\Exception $e) {
-                Log::warning("Could not query pgsql_payment bandhan.lot_details: " . $e->getMessage());
-                $lotBeneficiaryDetails = collect();
-            }
+            $pgLot = $this->resolvePaymentLotFromPgsql($lotNo);
+            $lotBeneficiaryDetails = $pgLot['details'];
+
+            $reqSuccess = $this->getDynamicParam($parsed, $rawData, ['responseSuccess', 'successCount', 'success_count']);
+            $reqFailed = $this->getDynamicParam($parsed, $rawData, ['responseFailed', 'rejectedCount', 'failed_count']);
+            $hasSimulationCounts = ($reqSuccess !== null || $reqFailed !== null);
+            $successLimit = $reqSuccess !== null ? (int)$reqSuccess : null;
+            $failedLimit = $reqFailed !== null ? (int)$reqFailed : null;
 
             $finalData = [];
 
@@ -1308,10 +1431,14 @@ class BandhanTransactionService
                 $total = $lotBeneficiaryDetails->count();
                 foreach ($lotBeneficiaryDetails as $detail) {
                     $transactionId = $detail->ld_id ?? $detail->id ?? '';
-                    $uniqueId = $detail->ben_id ?? '';
-                    $aadhaar = $detail->account_no ?? $detail->aadhaar_no ?? '';
+                    $uniqueId = $detail->family_serial ?? $detail->ben_id ?? $detail->beneficiary_id ?? '';
+                    $aadhaar = $detail->aadhaar_no ?? $detail->account_no ?? '';
 
-                    $sim = $this->getSimulatedTransactionStatus($idx, $total, $aadhaar);
+                    if ($hasSimulationCounts) {
+                        $sim = $this->getDynamicCountTransactionStatus($idx, $successLimit, $failedLimit, $aadhaar);
+                    } else {
+                        $sim = $this->getSimulatedTransactionStatus($idx, $total, $aadhaar);
+                    }
                     $statusCode = $detail->status_code ?? $detail->response_code ?? $sim['statusCode'];
                     $remarks = $detail->remarks ?? $detail->reason ?? $sim['remarks'];
 
@@ -1331,7 +1458,9 @@ class BandhanTransactionService
                         $uniqueId = $detail->beneficiary_id ?? '';
                         $aadhaar = $detail->account_number ?? '';
 
-                        $sim = $this->getSimulatedTransactionStatus($idx, $total, $aadhaar);
+                        $sim = $hasSimulationCounts
+                            ? $this->getDynamicCountTransactionStatus($idx, $successLimit, $failedLimit, $aadhaar)
+                            : $this->getSimulatedTransactionStatus($idx, $total, $aadhaar);
                         $statusCode = $sim['statusCode'];
                         $remarks = $sim['remarks'];
 
@@ -1366,7 +1495,9 @@ class BandhanTransactionService
                             $uniqueId = $cols[1] ?? '';
                             $aadhaar = $cols[4] ?? '';
 
-                            $sim = $this->getSimulatedTransactionStatus($idx, $total, $aadhaar);
+                            $sim = $hasSimulationCounts
+                                ? $this->getDynamicCountTransactionStatus($idx, $successLimit, $failedLimit, $aadhaar)
+                                : $this->getSimulatedTransactionStatus($idx, $total, $aadhaar);
                             $statusCode = $sim['statusCode'];
                             $remarks = $sim['remarks'];
 
@@ -1374,10 +1505,10 @@ class BandhanTransactionService
                             $idx++;
                         }
                     } else {
-                        $errResponse = response()->json([
-                            'status' => 'error',
-                            'message' => 'No beneficiary details found for lot number: ' . $lotNo
-                        ], 404);
+                        $errResp = $this->buildStandardSuccessResponse($parsed, 'No beneficiary details found for lot number: ' . $lotNo);
+                        $errResp['ResponseStatus'] = 'FAILURE';
+                        $errResp['ErrorCode'] = '404';
+                        $errResponse = response()->json($errResp, 404);
                         $this->logActionResponse($actionId, $errResponse, $lotNo);
                         return $errResponse;
                     }
@@ -1399,7 +1530,7 @@ class BandhanTransactionService
             ];
 
             $responseData = $this->buildTupleResponse($parsed, $recordsList, 0);
-            $response = response()->json(json_encode($responseData), 200);
+            $response = response()->json($responseData, 200);
             $this->logActionResponse($actionId, $response, $lotNo, ['transaction_records' => count($finalData)]);
             return $response;
         }
@@ -1480,16 +1611,28 @@ class BandhanTransactionService
         $lotNumber = null;
         $recordCount = null;
         $encryptedData = null;
+        $year = null;
+        $month = null;
+        $methodArgs = [];
 
         if (!empty($data['MethodArg']) && is_array($data['MethodArg'])) {
             foreach ($data['MethodArg'] as $arg) {
                 $fn = $arg['FieldName'] ?? '';
+                $val = $arg['Value'] ?? null;
+                if ($fn !== '') {
+                    $methodArgs[$fn] = $val;
+                    $methodArgs[ltrim($fn, '@')] = $val;
+                }
                 if ($fn === '@data') {
-                    $encryptedData = $arg['Value'] ?? null;
+                    $encryptedData = $val;
                 } elseif ($fn === '@lotNumber') {
-                    $lotNumber = $arg['Value'] ?? null;
+                    $lotNumber = $val;
                 } elseif ($fn === '@recordCount') {
-                    $recordCount = $arg['Value'] ?? null;
+                    $recordCount = $val;
+                } elseif ($fn === '@year') {
+                    $year = $val;
+                } elseif ($fn === '@month') {
+                    $month = $val;
                 }
             }
         }
@@ -1504,8 +1647,94 @@ class BandhanTransactionService
             'applicationId'     => $applicationId,
             'lotNumber'         => $lotNumber,
             'recordCount'       => $recordCount,
+            'year'              => $year,
+            'month'             => $month,
             'encryptedData'     => $encryptedData,
+            'methodArgs'        => $methodArgs,
         ];
+    }
+
+    /**
+     * Resolve a dynamic parameter from raw request data, query parameters, or MethodArg.
+     */
+    protected function getDynamicParam(array $parsed, array $rawData, array $keys, $default = null)
+    {
+        foreach ($keys as $key) {
+            if (array_key_exists($key, $rawData) && $rawData[$key] !== null && $rawData[$key] !== '') {
+                return $rawData[$key];
+            }
+            if (isset($parsed['methodArgs'][$key]) && $parsed['methodArgs'][$key] !== '') {
+                return $parsed['methodArgs'][$key];
+            }
+            $queryVal = request()->input($key);
+            if ($queryVal !== null && $queryVal !== '') {
+                return $queryVal;
+            }
+        }
+        return $default;
+    }
+
+    /**
+     * Resolve payment lot master and details from pgsql_payment by file_name or numeric lot_no.
+     *
+     * @return array{master: ?object, details: \Illuminate\Support\Collection}
+     */
+    protected function resolvePaymentLotFromPgsql(?string $lotNumber): array
+    {
+        $master = null;
+        $details = collect();
+
+        if (empty($lotNumber)) {
+            return ['master' => null, 'details' => $details];
+        }
+
+        try {
+            $cleanLot = trim((string)$lotNumber);
+            $masterQuery = DB::connection('pgsql_payment')->table('bandhan.lot_master')
+                ->where('file_name', $cleanLot);
+
+            if (ctype_digit($cleanLot)) {
+                $masterQuery->orWhere('lot_no', (int)$cleanLot);
+            }
+
+            $master = $masterQuery->first(['lot_no', 'ben_count', 'file_name']);
+
+            $resolvedLotNo = $master?->lot_no;
+            if ($resolvedLotNo === null && ctype_digit($cleanLot)) {
+                $resolvedLotNo = (int)$cleanLot;
+            }
+
+            if ($resolvedLotNo !== null) {
+                $details = DB::connection('pgsql_payment')->table('bandhan.lot_details')
+                    ->where('lot_no', $resolvedLotNo)
+                    ->orderBy('ld_id', 'asc')
+                    ->get();
+            }
+        } catch (\Exception $e) {
+            Log::warning("Could not query pgsql_payment bandhan lot tables: " . $e->getMessage());
+        }
+
+        return ['master' => $master, 'details' => $details];
+    }
+
+    /**
+     * Compute transaction status when explicit success/failure counts are requested.
+     */
+    protected function getDynamicCountTransactionStatus(int $index, ?int $successLimit, ?int $failedLimit, ?string $aadhaar = null): array
+    {
+        if ($successLimit !== null && $index < $successLimit) {
+            return ['statusCode' => '00', 'remarks' => '', 'status' => 'SUCCESS'];
+        }
+
+        $failCount = count($this->transactionFailureTypes);
+        $rejIdx = $index - ($successLimit ?? 0);
+        $type = $this->transactionFailureTypes[$rejIdx % $failCount];
+        $remarks = $type['remarks'];
+        if (!empty($type['hasAadhaar']) && !empty($aadhaar)) {
+            $remarks .= $aadhaar . ($type['suffix'] ?? '');
+        }
+
+        return ['statusCode' => $type['code'], 'remarks' => $remarks, 'status' => 'FAILED'];
     }
 
     /**
