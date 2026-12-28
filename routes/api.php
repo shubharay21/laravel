@@ -763,6 +763,8 @@ Route::post('/cmosvc/shared/wcdpullgriev/', function () {
             $dataArray = json_decode($response->getBody());
             if (is_array($dataArray)) {
                 $data = (object) ['details' => $dataArray];
+            if (is_array($dataArray)) {
+                $data = (object)['details' => $dataArray];
             } else {
                 $data = $dataArray;
             }
@@ -793,6 +795,7 @@ Route::post('/cmosvc/shared/wcdpushgrievatr/', function () {
 });
 
 Route::get('/WbDeath', function () {
+
     // dd('ok');
 
     try {
@@ -1006,3 +1009,4 @@ Route::post('/duplicatecheck', function () {
         "checkWith" => $request['checkWith']
     ]);
 });
+;
