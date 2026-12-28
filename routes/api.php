@@ -10,8 +10,28 @@ use App\Helpers\Encryption;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Http\Request;
 
+Route::post('/cmosvc/user/generateotp/', function () {
+    return response()->json([
+        "Data" => [
+            "login_as_role" => [
+                [
+                    "position_id" => 14556,
+                    "role_id" => 12,
+                    "role_name" => "DATA Integrator USER",
+                    "role_code" => "US012",
+                    "office_name" => "Women & Child Development and Social Welfare Department"
+                ]
+            ],
+            "Code" => "001",
+            "Message" => "Success"
+        ],
+        "Exception" => false,
+        "Errors" => null,
+        "Token" => null
+    ]);
+});
 
-Route::post('/cmosvc/user/login', function () {
+Route::post('/cmosvc/user/login/', function () {
     return response()->json([
         "Data" => [
             "admin_user_id" => 14206,
@@ -764,7 +784,7 @@ Route::post('/cmosvc/shared/wcdpullgriev/', function () {
             if (is_array($dataArray)) {
                 $data = (object) ['details' => $dataArray];
             if (is_array($dataArray)) {
-                $data = (object)['details' => $dataArray];
+                $data = (object) ['details' => $dataArray];
             } else {
                 $data = $dataArray;
             }
@@ -795,7 +815,6 @@ Route::post('/cmosvc/shared/wcdpushgrievatr/', function () {
 });
 
 Route::get('/WbDeath', function () {
-
     // dd('ok');
 
     try {
@@ -865,6 +884,7 @@ Route::post('/backend/api/Auth/v1/ApiLogin', function () {
         "message" => "Login Successful",
         "Exception" => false
     ], 200);
+
 });
 
 Route::post('/backend/api/DBTData/v1/SaveDbtDataApi', function () {
@@ -879,12 +899,14 @@ Route::post('/backend/api/DBTData/v1/SaveDbtDataApi', function () {
             "apiResponseStatus" => 1,
             "result" => $jsonData
         ], 200);
+
     }
 
     return response()->json([
         "apiResponseStatus" => 0,
         "result" => "File not found"
     ], 404);
+
 });
 
 Route::post('/wb/coeailabkol/ai_anurup_v1_d2', function () {
@@ -902,12 +924,14 @@ Route::post('/wb/coeailabkol/ai_anurup_v1_d2', function () {
             $jsonData,
             200
         );
+
     }
 
     return response()->json([
         "status" => "error",
         "message" => "File not found"
     ], 404);
+
 });
 
 Route::post('/wb/bcwd/certtificate_api/certdet', function () {
@@ -926,12 +950,14 @@ Route::post('/wb/bcwd/certtificate_api/certdet', function () {
             $jsonData,
             200
         );
+
     }
 
     return response()->json([
         "status" => "error",
         "message" => "File not found"
     ], 404);
+
 });
 
 Route::post('/wb/food-supplies/khadyasathi-info-via-aadhar', function () {
@@ -961,6 +987,7 @@ Route::post('/wb/food-supplies/khadyasathi-info-via-aadhar', function () {
                 ]
             ]
         ]);
+
     } else {
 
         return response()->json([
@@ -976,6 +1003,7 @@ Route::post('/wb/food-supplies/khadyasathi-info-via-aadhar', function () {
             ]
         ]);
     }
+
 });
 
 Route::post('/wb/food-supplies/wbulc-info-via-aadhar', function () {
@@ -991,6 +1019,7 @@ Route::post('/wb/food-supplies/wbulc-info-via-aadhar', function () {
             "name" => "TEST USER",
             "txnTime" => "2024-01-10 12:30:00"
         ]);
+
     } else {
 
         return response()->json([
@@ -1010,3 +1039,5 @@ Route::post('/duplicatecheck', function () {
     ]);
 });
 ;
+
+});
