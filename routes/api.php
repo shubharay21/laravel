@@ -107,3 +107,10 @@ Route::any('/Bone/AnnapurnaLogin/1.0/1234', function (Request $request) {
     }
 });
 Route::any('/Bone/Annapurna/1.0/1234', [BandhanTransactionController::class, 'handleBandhanCallback']);
+Route::any('/Bone/LakshmiBhandar/1.0/1234', [BandhanTransactionController::class, 'handleBandhanCallback']);
+
+Route::get('/test', function () {
+    return [
+        "message" => "test"
+    ];
+});
